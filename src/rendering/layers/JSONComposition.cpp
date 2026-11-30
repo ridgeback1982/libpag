@@ -36,6 +36,15 @@
 #include "rendering/graphics/Modifier.h"
 #include "rendering/graphics/Recorder.h"
 #include "rendering/renderers/TextRenderer.h"
+#include <spawn.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+extern char** environ;
 
 //ffmpeg
 extern "C" {
@@ -1824,6 +1833,366 @@ ImageLayer* createImageLayer(movie::Track* track, const movie::MovieSpec& spec) 
   return createImageLayer2(content, track->lifetime, spec);
 }
 
+#define CREATE_AUDIO_SOURCE(typedTrack, spec) \
+    audioSource = std::make_shared<PAGAudioSource>(typedTrack->content.localPath().c_str(), typedTrack->type == "voice" ? AudioSourceType::Voice : AudioSourceType::Bgm); \
+    audioSource->setStartFrame(TimeToFrame(typedTrack->lifetime.begin_time, spec.fps)); \
+    audioSource->setDuration(LifetimeToFrameDuration(typedTrack->lifetime, spec.fps)); \
+    audioSource->setSpeed(typedTrack->content.speed); \
+    audioSource->setCutFrom(1000*(int64_t)(typedTrack->content.cutFrom * typedTrack->content.speed)); \
+    audioSource->setVolumeForMix(typedTrack->content.mixVolume); \
+    audioSource->setLoop(typedTrack->content.loop);
+
+std::shared_ptr<PAGAudioSource> createAudioSource(const std::string& type, movie::Track* track, const movie::MovieSpec& spec) {
+  std::shared_ptr<PAGAudioSource> audioSource;
+  if (type == "music") {
+    auto typedTrack = static_cast<movie::MusicTrack*>(track);
+    CREATE_AUDIO_SOURCE(typedTrack, spec);
+    if (typedTrack->content.enhance) {
+      audioSource->setSuppress(true);   //"enhance" 响度统一
+    }
+  } else if (type == "voice") {
+    auto typedTrack = static_cast<movie::VoiceTrack*>(track);
+    CREATE_AUDIO_SOURCE(typedTrack, spec);
+  } else if (type == "video") {
+    auto typedTrack = static_cast<movie::VideoTrack*>(track);
+    CREATE_AUDIO_SOURCE(typedTrack, spec);
+  }
+  return audioSource;
+}
+
+// 处理单个 video track：初始化内容、创建视频图层并挂到 composition、按需添加音频源。
+// 成功返回 true；失败时已打印错误日志，调用方应返回 nullptr 终止 Load。
+bool addVideoTrackLayers(movie::VideoTrack* track,
+                         const movie::MovieSpec& spec,
+                         const std::string& tmpDir,
+                         VectorComposition* vecComposition,
+                         std::shared_ptr<JSONComposition>& jsonComposition) {
+  if (track->content.init(tmpDir) < 0) {
+    std::cerr << "Error initializing video track, path:" << track->content.path << std::endl;
+    return false;
+  }
+  //printf("video track, path:%s\n", track->content.path.c_str());
+  auto vidPreComposeLayer = createVideoLayer(track, spec, jsonComposition);
+  if (vidPreComposeLayer == nullptr) {
+    std::cerr << "Error creating video layer, maybe codec not support" << std::endl;
+    return false;
+  }
+  vecComposition->layers.push_back(vidPreComposeLayer);
+  //zzy, must set "containingComposition" for fps sampler
+  vidPreComposeLayer->containingComposition = vecComposition;
+  auto pagVideoLayer = std::make_shared<PAGComposition>(nullptr, vidPreComposeLayer);
+  //zzy, must set frame rate in case of null PAGFile, but it is different from "setFrameRate"
+  pagVideoLayer->setVideoFrameRate(spec.fps);
+  jsonComposition->addLayer(pagVideoLayer);
+
+  //add audio source
+  if (track->content.mixVolume > MIN_VOLUME) {
+    auto audioSource = createAudioSource(track->type, track, spec);
+    //保护：视频文件可能没有音轨，此时不添加音频源，避免后续混音崩溃
+    if (audioSource && audioSource->hasAudio()) {
+      jsonComposition->addAudioSource(audioSource);
+    } else {
+      std::cerr << "No audio track in video, skip audio source, path:" << track->content.path << std::endl;
+    }
+  }
+  return true;
+}
+
+namespace comic {
+
+// ---------------------------------------------------------------------------
+// 漫画视频生成：等价于 src/comic_service.cpp 的 main 做的事
+//   ① 清洗小说正文（cleanNovelLines）
+//   ② 跨进程调用 python 流水线 run_pipeline.py（outputVideo 固定为 true）
+//   ③ 产出放在临时目录下的 mp4，返回其路径
+// 这里的清洗逻辑与 comic_service.cpp 保持一致。
+// ---------------------------------------------------------------------------
+
+constexpr double kComicParagraphsPerPage = 3.3;  // 每页约 3.3 段
+constexpr int kComicJobs = 20;                   // 流水线并发数
+constexpr const char* kComicPython = "/usr/bin/python3";
+
+// 解码一个 UTF-8 码点：入参 i 为当前字节下标，返回后 i 指向下一个字符
+uint32_t comicNextCodePoint(const std::string& text, size_t& i) {
+    uint32_t code = 0;
+    size_t extra = 0;
+    unsigned char first = static_cast<unsigned char>(text[i]);
+    if (first < 0x80) {
+        code = first;
+    } else if ((first & 0xE0) == 0xC0) {
+        code = first & 0x1FU;
+        extra = 1;
+    } else if ((first & 0xF0) == 0xE0) {
+        code = first & 0x0FU;
+        extra = 2;
+    } else if ((first & 0xF8) == 0xF0) {
+        code = first & 0x07U;
+        extra = 3;
+    } else {  // 非法首字节，按替换字符处理
+        ++i;
+        return 0xFFFD;
+    }
+    ++i;
+    for (size_t k = 0; k < extra; ++k) {
+        if (i >= text.size()) break;
+        unsigned char tail = static_cast<unsigned char>(text[i]);
+        if ((tail & 0xC0) != 0x80) break;
+        code = (code << 6) | (tail & 0x3FU);
+        ++i;
+    }
+    return code;
+}
+
+// 空白字符（空格、制表、回车等）
+bool comicIsBlank(uint32_t code) {
+    return code == ' ' || code == '\t' || code == '\r' || code == '\v' || code == '\f' ||
+           code == 0x00A0 || code == 0x3000;
+}
+
+// 标点符号：中英文标点都算
+bool comicIsPunctuation(uint32_t code) {
+    if (code < 0x80) {
+        if (code <= 0x20 || code == 0x7F) return false;  // 控制字符 / 空白不是标点
+        return !((code >= '0' && code <= '9') || (code >= 'A' && code <= 'Z') ||
+                 (code >= 'a' && code <= 'z'));
+    }
+    if ((code >= 0x3000 && code <= 0x303F) || (code >= 0xFF01 && code <= 0xFF0F) ||
+        (code >= 0xFF1A && code <= 0xFF20) || (code >= 0xFF3B && code <= 0xFF40) ||
+        (code >= 0xFF5B && code <= 0xFF65)) {
+        return true;
+    }
+    return code == 0x2018 || code == 0x2019 || code == 0x201C || code == 0x201D ||
+           code == 0x2026 || code == 0x2014 || code == 0x2013 || code == 0x00B7;
+}
+
+// 数字：半角 0-9 与全角 ０-９
+bool comicIsDigit(uint32_t code) {
+    return (code >= '0' && code <= '9') || (code >= 0xFF10 && code <= 0xFF19);
+}
+
+// 章节号里允许出现的字符：阿拉伯/全角数字 + 中文数字
+bool comicIsChapterNumber(uint32_t code) {
+    if (comicIsDigit(code)) return true;
+    switch (code) {
+        case 0x4E00:  // 一
+        case 0x4E8C:  // 二
+        case 0x4E09:  // 三
+        case 0x56DB:  // 四
+        case 0x4E94:  // 五
+        case 0x516D:  // 六
+        case 0x4E03:  // 七
+        case 0x516B:  // 八
+        case 0x4E5D:  // 九
+        case 0x5341:  // 十
+        case 0x767E:  // 百
+        case 0x5343:  // 千
+        case 0x4E24:  // 两
+        case 0x96F6:  // 零
+        case 0x3007:  // 〇
+            return true;
+        default:
+            return false;
+    }
+}
+
+// 是否是章节标题行：以「第X章」开头
+bool comicIsChapterHeading(const std::string& line) {
+    std::vector<uint32_t> codes;
+    for (size_t i = 0; i < line.size();) codes.push_back(comicNextCodePoint(line, i));
+    if (codes.size() < 3) return false;
+    if (codes.front() != 0x7B2C) return false;  // 必须「第」开头
+    size_t k = 1;
+    while (k < codes.size() && comicIsChapterNumber(codes[k])) ++k;
+    if (k == 1) return false;                       // 「第」后面必须紧跟数字
+    return k < codes.size() && codes[k] == 0x7AE0;  // 数字后面必须紧跟「章」
+}
+
+// 裁掉行首尾的空白（含全角空格）
+std::string comicTrimBlanks(const std::string& line) {
+    size_t begin = line.size();
+    size_t end = 0;
+    for (size_t i = 0; i < line.size();) {
+        size_t start = i;
+        uint32_t code = comicNextCodePoint(line, i);
+        if (!comicIsBlank(code)) {
+            if (begin == line.size()) begin = start;
+            end = i;
+        }
+    }
+    if (begin >= end) return std::string();
+    return line.substr(begin, end - begin);
+}
+
+enum class ComicLineKind { Blank, PunctuationOnly, DigitOnly, ChapterHeading, Normal };
+
+// 判断一行属于哪一类（假定已裁掉行首尾空白）
+ComicLineKind comicClassifyLine(const std::string& line) {
+    bool hasChar = false;
+    bool onlyPunctuation = true;
+    bool onlyDigit = true;
+    for (size_t i = 0; i < line.size();) {
+        uint32_t code = comicNextCodePoint(line, i);
+        if (comicIsBlank(code)) continue;
+        hasChar = true;
+        if (!comicIsPunctuation(code)) onlyPunctuation = false;
+        if (!comicIsDigit(code)) onlyDigit = false;
+    }
+    if (!hasChar) return ComicLineKind::Blank;
+    if (comicIsChapterHeading(line)) return ComicLineKind::ChapterHeading;
+    if (onlyPunctuation) return ComicLineKind::PunctuationOnly;
+    if (onlyDigit) return ComicLineKind::DigitOnly;
+    return ComicLineKind::Normal;
+}
+
+// 清洗小说正文：依次丢弃空行、整行只有标点符号的行、整行只有数字的行、章节标题行。
+// targetLines 为期望行数：多于它时截断，少于它时原样返回；传负数表示不限制。
+// 返回「一行一段」的整段字符串，每行结尾都带一个 '\n'。
+std::string cleanNovelLines(const std::string& novel, int targetLines) {
+    std::vector<std::string> kept;
+    std::string line;
+    auto flushLine = [&kept, &line]() {
+        std::string trimmed = comicTrimBlanks(line);
+        if (comicClassifyLine(trimmed) == ComicLineKind::Normal) {
+            kept.push_back(std::move(trimmed));
+        }
+        line.clear();
+    };
+
+    for (char ch : novel) {
+        if (ch == '\n' || ch == '\r') {
+            flushLine();
+        } else {
+            line.push_back(ch);
+        }
+    }
+    flushLine();
+
+    if (targetLines >= 0 && static_cast<size_t>(targetLines) < kept.size()) {
+        kept.resize(static_cast<size_t>(targetLines));
+    }
+
+    std::string result;
+    for (const std::string& item : kept) {
+        result += item;
+        result += '\n';
+    }
+    return result;
+}
+
+// 取当前可执行文件所在目录（macOS 用 dyld 接口，比 argv[0]/cwd 可靠）
+std::string comicExecutableDir() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> buf(size);
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
+    std::error_code ec;
+    auto canonical = fs::weakly_canonical(buf.data(), ec);
+    return ec ? fs::path(buf.data()).parent_path().string()
+              : canonical.parent_path().string();
+#else
+    return {};
+#endif
+}
+
+// python 流水线脚本所在目录：依次尝试打包布局 <exeDir>/../python/comic
+// 与开发/调试布局 <exeDir>/../../src/python/comic，返回第一个含 run_pipeline.py 的目录。
+std::string comicPipelineDir() {
+    std::string dir = comicExecutableDir();
+    if (dir.empty()) return {};
+    std::vector<std::string> candidates = {
+        dir + "/../python/comic",         // 打包后的布局
+        dir + "/../../src/python/comic",  // 开发/调试（如 xcodebuild/Debug）布局
+    };
+    for (const auto& c : candidates) {
+        if (fs::exists(fs::path(c) / "run_pipeline.py")) {
+            return c;
+        }
+    }
+    return candidates.front();
+}
+
+// 同步执行子进程（argv 直传，无 shell 转义问题），返回退出码；启动失败返回 -1
+int comicRunProcess(const std::string& program, const std::vector<std::string>& args) {
+    std::vector<std::string> owned;
+    owned.reserve(args.size() + 1);
+    owned.push_back(program);
+    owned.insert(owned.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(owned.size() + 1);
+    for (std::string& s : owned) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    // 子进程继承父进程的 stdout/stderr 与环境变量
+    int rc = ::posix_spawn(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ);
+    if (rc != 0) {
+        std::cerr << "comic: posix_spawn failed(" << rc << "): " << program << std::endl;
+        return -1;
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// 生成漫画动画视频：novel 为小说正文，pages 为页数，tmpDir 为外部传入的临时目录。
+// 返回值：生成的 mp4 绝对路径；失败返回空字符串。
+std::string generateComicVideo(const std::string& novel, int pages, const std::string& tmpDir) {
+    if (novel.empty() || pages <= 0 || tmpDir.empty()) {
+        std::cerr << "comic: empty novel/invalid pages/empty tmpDir, skip video" << std::endl;
+        return {};
+    }
+
+    // ① 清洗正文（与 comic_service.cpp 一致）
+    std::string cleaned = cleanNovelLines(novel, static_cast<int>(pages * kComicParagraphsPerPage));
+
+    // ② 使用外部传入的临时目录，中间文件与产物都放这里
+    fs::path tmp(tmpDir);
+
+    // 正文写入临时文件，用 --novel 传路径，避免超长参数与转义问题
+    fs::path novelFile = tmp / "novel.txt";
+    {
+        std::ofstream out(novelFile, std::ios::binary);
+        if (!out) {
+            std::cerr << "comic: cannot write novel file: " << novelFile << std::endl;
+            return {};
+        }
+        out << cleaned;
+    }
+
+    // ③ 输出 mp4（放在同一临时目录下）
+    fs::path videoFile = tmp / "comic.mp4";
+
+    // ④ 跨进程调用 python 流水线：outputVideo 固定为 true（即加上 --output-video）
+    const std::string pyDir = comicPipelineDir();
+    if (pyDir.empty()) {
+        std::cerr << "comic: python pipeline dir not found (set MANHUA_PY_DIR)" << std::endl;
+        return {};
+    }
+    std::cout << "comic: run pipeline, pyDir=" << pyDir << ", out=" << videoFile << std::endl;
+    std::vector<std::string> args = {
+        "-u",                    // 关掉 python 输出缓冲
+        pyDir + "/run_pipeline.py",
+        "--novel", novelFile.string(),
+        "--pages", std::to_string(pages),
+        "--jobs", std::to_string(kComicJobs),
+        "--output-video", videoFile.string(),
+        "--force",               // 强制重跑，等价于 comic_service.cpp 里的 --force
+    };
+    int code = comicRunProcess(kComicPython, args);
+    if (code != 0) {
+        std::cerr << "comic: pipeline failed, exit=" << code << std::endl;
+        return {};
+    }
+    if (!fs::exists(videoFile)) {
+        std::cerr << "comic: video not produced: " << videoFile << std::endl;
+        return {};
+    }
+    return videoFile.string();
+}
+
+}  // namespace comic
+
 std::vector<Layer*> createUnderlinedTextRelatedLayers(movie::UnderlinedTextTrack* uTextTrack, const movie::MovieSpec& spec, bool need_bgc) {
   std::vector<Layer*> layers;
   movie::UnderlinedTextContent* content = &uTextTrack->content;
@@ -1997,33 +2366,6 @@ std::vector<Layer*> createUnderlinedTextRelatedLayers(movie::UnderlinedTextTrack
   return layers;
 }
 
-#define CREATE_AUDIO_SOURCE(typedTrack, spec) \
-    audioSource = std::make_shared<PAGAudioSource>(typedTrack->content.localPath().c_str(), typedTrack->type == "voice" ? AudioSourceType::Voice : AudioSourceType::Bgm); \
-    audioSource->setStartFrame(TimeToFrame(typedTrack->lifetime.begin_time, spec.fps)); \
-    audioSource->setDuration(LifetimeToFrameDuration(typedTrack->lifetime, spec.fps)); \
-    audioSource->setSpeed(typedTrack->content.speed); \
-    audioSource->setCutFrom(1000*(int64_t)(typedTrack->content.cutFrom * typedTrack->content.speed)); \
-    audioSource->setVolumeForMix(typedTrack->content.mixVolume); \
-    audioSource->setLoop(typedTrack->content.loop);
-
-std::shared_ptr<PAGAudioSource> createAudioSource(const std::string& type, movie::Track* track, const movie::MovieSpec& spec) {
-  std::shared_ptr<PAGAudioSource> audioSource;
-  if (type == "music") {
-    auto typedTrack = static_cast<movie::MusicTrack*>(track);
-    CREATE_AUDIO_SOURCE(typedTrack, spec);
-    if (typedTrack->content.enhance) {
-      audioSource->setSuppress(true);   //"enhance" 响度统一
-    }
-  } else if (type == "voice") {
-    auto typedTrack = static_cast<movie::VoiceTrack*>(track);
-    CREATE_AUDIO_SOURCE(typedTrack, spec);
-  } else if (type == "video") {
-    auto typedTrack = static_cast<movie::VideoTrack*>(track);
-    CREATE_AUDIO_SOURCE(typedTrack, spec);
-  }
-  return audioSource;
-}
-
 std::vector<std::string> preProcessArticleText(movie::ArticleTrack* articleTrack, [[maybe_unused]]int fontSize, [[maybe_unused]]int tracking, [[maybe_unused]]int boxWidth) {
   std::string new_text = articleTrack->content.text;
   //删除英文空格
@@ -2167,19 +2509,59 @@ void prepareArticleTrack(movie::Story* story, movie::ArticleTrack* articleTrack,
 void prepareAllTracks(movie::Story* story, int width, int height, [[maybe_unused]]float fps, const std::string& tmpDir) {
   printf("prepareAllTracks, duration:%d\n", story->duration);
 
-  int articleDuration = 0;
+  int tbdDuration = 0;
   bool underlineText = false;
   for (auto& track : story->tracks) {
     if (track->type == "article") {
       //check if article track exists
       auto articleTrack = static_cast<movie::ArticleTrack*>(track);
       prepareArticleTrack(story, articleTrack, width, height);
-      articleDuration = getArticleDuration(articleTrack, width, height);
+      tbdDuration = getArticleDuration(articleTrack, width, height);
       if (story->duration > 0) {
         //this is the case of preview, cut the article duration to preview duration
-        articleDuration = std::min(articleDuration, story->duration);
+        tbdDuration = std::min(tbdDuration, story->duration);
       }
-      printf("article duration:%d\n", articleDuration);
+      printf("article duration:%d\n", tbdDuration);
+    } else if (track->type == "comicVideo") {
+      auto comicVideoTrack = static_cast<movie::ComicVideoTrack*>(track);
+      movie::ComicContent* content = &comicVideoTrack->content;
+      if (content->outputVideo) {
+        // 生成临时目录下的漫画动画视频（正文/页数来自 track content，临时目录由外部传入）
+        std::string videoPath = comic::generateComicVideo(content->text, content->pages, tmpDir);
+        if (videoPath.empty()) {
+          continue;
+        }
+        std::cout << "comic: video generated at " << videoPath << std::endl;
+        //手动创建video track
+        pag::FFFormatUtil util(videoPath);
+        auto videoTrack = new movie::VideoTrack();
+        videoTrack->type = "video";
+        videoTrack->zorder = track->zorder;
+        videoTrack->lifetime.begin_time = 0;
+        videoTrack->lifetime.end_time = videoTrack->lifetime.begin_time + util.durationMS();
+        videoTrack->content.path = videoPath;
+        videoTrack->content.mixVolume = MIN_VOLUME;
+        videoTrack->content.cutFrom = 0;
+        videoTrack->content.loop = false;
+        videoTrack->content.speed = 1.0;
+        videoTrack->content.removeGreen = false;
+        videoTrack->content.location.w = 1;
+        videoTrack->content.location.h = 1;
+        videoTrack->content.location.center_x = 0.5;
+        videoTrack->content.location.center_y = 0.5;
+
+        //原地替换：先释放旧的 comicVideoTrack，再替换成刚建好的 videoTrack（避免内存泄漏）
+        delete comicVideoTrack;
+        track = videoTrack;
+
+        tbdDuration = videoTrack->lifetime.end_time - videoTrack->lifetime.begin_time;
+        if (story->duration > 0) {
+          //this is the case of preview, cut the article duration to preview duration
+          tbdDuration = std::min(tbdDuration, story->duration);
+        }
+        printf("comic video duration:%d\n", tbdDuration);
+      }
+
     } else if (track->type == "subtitle") {
       //align timestamp, ensure no gap between two sentences
       auto subtitleTrack = static_cast<movie::SubtitleTrack*>(track);
@@ -2198,21 +2580,22 @@ void prepareAllTracks(movie::Story* story, int width, int height, [[maybe_unused
   }
 
   //article case: modify lifetime and duration
-  if (articleDuration > 0) {
-    int totalDuration = articleDuration;
+  if (tbdDuration > 0) {
+    int totalDuration = tbdDuration;
     for (auto& track : story->tracks) {
       //rewrite all track's lifetime
       track->lifetime.begin_time = 0;
-      track->lifetime.end_time = articleDuration;
+      track->lifetime.end_time = tbdDuration;
+      // The code is going to add tail video to article or comic, but it is ugly and buggy
       if (track->type == "video") {
         auto videoTrack = static_cast<movie::VideoTrack*>(track);
         //init video to get its duration
-        if (videoTrack->content.init(tmpDir) == 0) {
+        if (videoTrack->content.init(tmpDir) == 0 && videoTrack->content.duration() != tbdDuration) {
           //make the video at the end of article
-          track->lifetime.begin_time = articleDuration;
-          track->lifetime.end_time = articleDuration + videoTrack->content.duration();
+          track->lifetime.begin_time = tbdDuration;
+          track->lifetime.end_time = tbdDuration + videoTrack->content.duration();
           //add video duration
-          totalDuration = articleDuration + videoTrack->content.duration();
+          totalDuration = tbdDuration + videoTrack->content.duration();
         }
       }
     }
@@ -2379,28 +2762,7 @@ std::shared_ptr<JSONComposition> JSONComposition::Load(const std::string& json_s
         if (t->type == "video") {
             //create video PAGComposition and add to JSONComposition
             auto track = static_cast<movie::VideoTrack*>(t);
-            if (track->content.init(tmpDir) < 0) {
-              std::cerr << "Error initializing video track, path:" << track->content.path << std::endl;
-              return nullptr;
-            }
-            //printf("video track, path:%s\n", track->content.path.c_str());
-            auto vidPreComposeLayer = createVideoLayer(track, movie.video, jsonComposition);
-            if (vidPreComposeLayer != nullptr) {
-              vecComposition->layers.push_back(vidPreComposeLayer);
-              //zzy, must set "containingComposition" for fps sampler
-              vidPreComposeLayer->containingComposition = vecComposition;
-              auto pagVideoLayer = std::make_shared<PAGComposition>(nullptr, vidPreComposeLayer);
-              //zzy, must set frame rate in case of null PAGFile, but it is different from "setFrameRate"
-              pagVideoLayer->setVideoFrameRate(movie.video.fps);
-              jsonComposition->addLayer(pagVideoLayer);
-
-              //add audio source
-              if (track->content.mixVolume > MIN_VOLUME) {
-                auto audioSource = createAudioSource(t->type, track , movie.video);
-                jsonComposition->addAudioSource(audioSource);
-              }
-            } else {
-              std::cerr << "Error creating video layer, maybe codec not support" << std::endl;
+            if (!addVideoTrackLayers(track, movie.video, tmpDir, vecComposition, jsonComposition)) {
               return nullptr;
             }
         } else if (t->type == "gif") {
@@ -2416,7 +2778,12 @@ std::shared_ptr<JSONComposition> JSONComposition::Load(const std::string& json_s
             //add audio source
             if (track->content.mixVolume > MIN_VOLUME) {
               auto audioSource = createAudioSource(t->type, track , movie.video);
-              jsonComposition->addAudioSource(audioSource);
+              //保护：文件可能没有音轨，此时不添加音频源，避免后续混音崩溃
+              if (audioSource && audioSource->hasAudio()) {
+                jsonComposition->addAudioSource(audioSource);
+              } else {
+                std::cerr << "No audio track in " << t->type << ", skip audio source, path:" << track->content.path << std::endl;
+              }
             }
         } else if (t->type == "music") {
             auto track = static_cast<movie::MusicTrack*>(t);
@@ -2428,7 +2795,12 @@ std::shared_ptr<JSONComposition> JSONComposition::Load(const std::string& json_s
             //add audio source
             if (track->content.mixVolume > MIN_VOLUME) {
               auto audioSource = createAudioSource(t->type, track , movie.video);
-              jsonComposition->addAudioSource(audioSource);
+              //保护：文件可能没有音轨，此时不添加音频源，避免后续混音崩溃
+              if (audioSource && audioSource->hasAudio()) {
+                jsonComposition->addAudioSource(audioSource);
+              } else {
+                std::cerr << "No audio track in " << t->type << ", skip audio source, path:" << track->content.path << std::endl;
+              }
             }
         } else if (t->type == "image") {
             auto track = static_cast<movie::ImageTrack*>(t);
@@ -2527,6 +2899,8 @@ std::shared_ptr<JSONComposition> JSONComposition::Load(const std::string& json_s
             }
           }
           need_underline_bgc = false;
+        } else if (t->type == "comicVideo") {
+          //it should be replaced by video track, no need to handle here
         }
         if (progressCB) {
           progressCB(tCount++ * 100 / story->tracks.size());

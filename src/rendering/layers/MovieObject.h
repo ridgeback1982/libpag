@@ -366,6 +366,29 @@ namespace movie {
         ArticleContent::to_json(j, a);        
     }
 
+    class ComicContent {
+    public:
+        std::string text;
+        int pages = 30;     // default pages per comic
+        bool outputVideo = false;
+        static void from_json(const json& j, ComicContent& c) {
+            j.at("text").get_to(c.text);
+            if (j.contains("pages"))
+                j.at("pages").get_to(c.pages);
+            if (j.contains("outputVideo"))
+                j.at("outputVideo").get_to(c.outputVideo);
+        }
+        static void to_json(json& j, const ComicContent& c) {
+            j = {{"text", c.text}, {"pages", c.pages}, {"outputVideo", c.outputVideo}};
+        }
+    };
+    void from_json(const json& j, ComicContent& c) {
+        ComicContent::from_json(j, c);
+    }
+    void to_json(json& j, const ComicContent& c) {
+        ComicContent::to_json(j, c);
+    }
+
     class UnderlinedTextContent {
     public:
         std::vector<Sentence> sentences;
@@ -609,6 +632,25 @@ namespace movie {
         ArticleTrack::to_json(j, a);
     }
 
+    class ComicVideoTrack : public Track {
+    public:
+        ComicContent content;
+        static void from_json(const json& j, ComicVideoTrack& c) {
+            Track::from_json(j, c);
+            j.at("content").get_to(c.content);
+        }
+        static void to_json(json& j, const ComicVideoTrack& c) {
+            Track::to_json(j, c);
+            j["content"] = c.content;
+        }
+    };
+    void from_json(const json& j, ComicVideoTrack& c) {
+        ComicVideoTrack::from_json(j, c);
+    }
+    void to_json(json& j, const ComicVideoTrack& c) {
+        ComicVideoTrack::to_json(j, c);
+    }
+
     //zzy, 转场动画描述：属于整条 story 的独立时间线事件，与具体 track 无关
     class VideoTransition {
     public:
@@ -694,6 +736,10 @@ namespace movie {
                     auto t = new ArticleTrack();
                     ArticleTrack::from_json(jtrack, *t);
                     s.tracks.push_back(t);
+                } else if (jtrack.at("type").get<std::string>() == "comicVideo") {
+                    auto t = new ComicVideoTrack();
+                    ComicVideoTrack::from_json(jtrack, *t);
+                    s.tracks.push_back(t);
                 } else if (jtrack.at("type").get<std::string>() == "underlinetext") {
                     auto t = new UnderlinedTextTrack();
                     UnderlinedTextTrack::from_json(jtrack, *t);
@@ -746,6 +792,10 @@ namespace movie {
                 } else if (t->type == "article") {
                     auto jtrack = json::object();
                     ArticleTrack::to_json(jtrack, *static_cast<ArticleTrack*>(t));
+                    tracks.push_back(jtrack);
+                } else if (t->type == "comicVideo") {
+                    auto jtrack = json::object();
+                    ComicVideoTrack::to_json(jtrack, *static_cast<ComicVideoTrack*>(t));
                     tracks.push_back(jtrack);
                 } else if (t->type == "underlinetext") {
                     auto jtrack = json::object();

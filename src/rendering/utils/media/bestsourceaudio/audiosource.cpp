@@ -157,10 +157,19 @@ LWAudioDecoder::LWAudioDecoder(const char *SourceFile, int Track, const FFmpegOp
         Packet = av_packet_alloc();
         OpenFile(SourceFile, Track, Options);
 
+        //保护：文件没有音轨或解码器打开失败时，CodecContext 为空。
+        //此时若继续解码会解引用空指针崩溃，直接返回，AP 保持零值（表示无可用音频）。
+        if (CodecContext == nullptr) {
+            std::cerr << "No usable audio decoder for source: " << SourceFile << std::endl;
+            DecodeSuccess = false;
+            return;
+        }
+
         DecodeSuccess = DecodeNextAVFrame();
         
-        if (!DecodeSuccess) {
+        if (!DecodeSuccess || DecodeFrame == nullptr) {
             std::cerr << "Couldn't decode initial frame" << std::endl;
+            return;
         }
 
         AP.IsFloat = (DecodeFrame->format == AV_SAMPLE_FMT_FLTP || DecodeFrame->format == AV_SAMPLE_FMT_FLT || DecodeFrame->format == AV_SAMPLE_FMT_DBLP || DecodeFrame->format == AV_SAMPLE_FMT_DBL);
@@ -288,7 +297,12 @@ BestAudioSource::BestAudioSource(const char *SourceFile, int Track, const FFmpeg
         FFOptions = *Options;
     Decoders[0] = new LWAudioDecoder(Source.c_str(), Track, FFOptions);
     AP = Decoders[0]->GetAudioProperties();
-    MaxSize = (100 * 1024 * 1024) / (static_cast<size_t>(AP.Channels) * AP.BytesPerSample);
+    //保护：无音轨时 AP.Channels/BytesPerSample 为 0，直接相除会除零，这里给出安全默认值
+    if (AP.Channels > 0 && AP.BytesPerSample > 0) {
+        MaxSize = (100 * 1024 * 1024) / (static_cast<size_t>(AP.Channels) * AP.BytesPerSample);
+    } else {
+        MaxSize = 100 * 1024 * 1024;
+    }
 }
 
 BestAudioSource::~BestAudioSource() {

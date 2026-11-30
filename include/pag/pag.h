@@ -877,6 +877,9 @@ public:
 
   void setSuppress(bool suppress);    //for music "enhance" 响度统一
   int volumeForMix() const;
+
+  //是否存在可解码的音轨（如视频文件本身没有音轨、或打开失败时为 false）
+  bool hasAudio() const;
   
   void setCutFrom(int64_t timeMicroSec);
   void setCutTo(int64_t timeMicroSec);

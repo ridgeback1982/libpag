@@ -87,6 +87,10 @@ int PAGAudioSource::volumeForMix() const {
      return _mixVolume; 
 }
 
+bool PAGAudioSource::hasAudio() const {
+    return _ffAudioReader != nullptr && _ffAudioReader->getChannels() > 0 && _ffAudioReader->getSampleRate() > 0;
+}
+
 int PAGAudioSource::readAudioBySamples(int64_t samples, uint8_t** buffers, int bufferSize, int targetSampleRate, int targetFormat, int targetChannels) {
     if (targetSampleRate == 0 || targetChannels == 0)
         return 0;
