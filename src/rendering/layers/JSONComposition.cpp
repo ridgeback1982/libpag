@@ -1898,12 +1898,12 @@ bool addVideoTrackLayers(movie::VideoTrack* track,
   return true;
 }
 
-namespace comic {
+namespace tuwen {
 
 // ---------------------------------------------------------------------------
 // 漫画视频生成：等价于 src/comic_service.cpp 的 main 做的事
 //   ① 清洗小说正文（cleanNovelLines）
-//   ② 跨进程调用 python 流水线 run_comic_pipeline.py（outputVideo 固定为 true）
+//   ② 跨进程调用 python 流水线 run_pipeline.py（outputVideo 固定为 true）
 //   ③ 产出放在临时目录下的 mp4，返回其路径
 // 这里的清洗逻辑与 comic_service.cpp 保持一致。
 // ---------------------------------------------------------------------------
@@ -2096,7 +2096,7 @@ std::string comicExecutableDir() {
 }
 
 // python 流水线脚本所在目录：依次尝试打包布局 <exeDir>/../python/comic
-// 与开发/调试布局 <exeDir>/../../src/python/comic，返回第一个含 run_comic_pipeline.py 的目录。
+// 与开发/调试布局 <exeDir>/../../src/python/comic，返回第一个含 run_pipeline.py 的目录。
 std::string comicPipelineDir() {
     std::string dir = comicExecutableDir();
     if (dir.empty()) return {};
@@ -2105,7 +2105,7 @@ std::string comicPipelineDir() {
         dir + "/../../src/python/comic",  // 开发/调试（如 xcodebuild/Debug）布局
     };
     for (const auto& c : candidates) {
-        if (fs::exists(fs::path(c) / "run_comic_pipeline.py")) {
+        if (fs::exists(fs::path(c) / "run_pipeline.py")) {
             return c;
         }
     }
@@ -2172,7 +2172,7 @@ std::string generateComicVideo(const std::string& novel, int pages, const std::s
     std::cout << "comic: run pipeline, pyDir=" << pyDir << ", out=" << videoFile << std::endl;
     std::vector<std::string> args = {
         "-u",                    // 关掉 python 输出缓冲
-        pyDir + "/run_comic_pipeline.py",
+        pyDir + "/run_pipeline.py",
         "--novel", novelFile.string(),
         "--pages", std::to_string(pages),
         "--jobs", std::to_string(kComicJobs),
@@ -2191,7 +2191,7 @@ std::string generateComicVideo(const std::string& novel, int pages, const std::s
     return videoFile.string();
 }
 
-}  // namespace comic
+}  // namespace tuwen
 
 std::vector<Layer*> createUnderlinedTextRelatedLayers(movie::UnderlinedTextTrack* uTextTrack, const movie::MovieSpec& spec, bool need_bgc) {
   std::vector<Layer*> layers;
@@ -2527,7 +2527,7 @@ void prepareAllTracks(movie::Story* story, int width, int height, [[maybe_unused
       movie::ComicContent* content = &comicVideoTrack->content;
       if (content->outputVideo) {
         // 生成临时目录下的漫画动画视频（正文/页数来自 track content，临时目录由外部传入）
-        std::string videoPath = comic::generateComicVideo(content->text, content->pages, tmpDir);
+        std::string videoPath = tuwen::generateComicVideo(content->text, content->pages, tmpDir);
         if (videoPath.empty()) {
           continue;
         }
