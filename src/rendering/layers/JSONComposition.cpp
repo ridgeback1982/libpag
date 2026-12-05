@@ -2182,11 +2182,15 @@ std::string generateTuwenVideo(const std::string& novel, int pages, const std::s
         "-u",                    // 关掉 python 输出缓冲
         pyDir + "/run_pipeline.py",
         "--novel", novelFile.string(),
-        "--pages", std::to_string(pages),
         "--jobs", std::to_string(kTuwenJobs),
         "--output-video", videoFile.string(),
         "--force",               // 强制重跑，等价于 tuwen_service.cpp 里的 --force
     };
+    if (style == "comic") {
+        // --pages 只有漫画流水线支持；插画流水的镜头数由小说自然段数决定
+        args.push_back("--pages");
+        args.push_back(std::to_string(pages));
+    }
     int code = runPythonProcess(kPython, args);
     if (code != 0) {
         std::cerr << "tuwen: pipeline failed, exit=" << code << std::endl;
