@@ -1128,7 +1128,8 @@ class PAG_API PAGComposition : public PAGLayer {
 class PAG_API JSONComposition : public PAGComposition {
 public:
   static std::shared_ptr<JSONComposition> LoadTest(const std::string& json);
-  static std::shared_ptr<JSONComposition> Load(const std::string& json, std::string tmp_dir="", const std::function<void(int)>& progressCB = nullptr);
+  //zzy, tmp_dir 必须由调用方创建并负责清理（传入空值会直接返回 nullptr）
+  static std::shared_ptr<JSONComposition> Load(const std::string& json, std::string tmp_dir, const std::function<void(int)>& progressCB = nullptr);
 
   //zzy, 转场动画窗口，单位为帧，窗口为 [startFrame, endFrame)
   struct VideoTransitionSpec {

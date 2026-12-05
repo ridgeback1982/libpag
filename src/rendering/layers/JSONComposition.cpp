@@ -1901,19 +1901,19 @@ bool addVideoTrackLayers(movie::VideoTrack* track,
 namespace tuwen {
 
 // ---------------------------------------------------------------------------
-// 漫画视频生成：等价于 src/comic_service.cpp 的 main 做的事
+// 漫画视频生成：等价于 src/tuwen_service.cpp 的 main 做的事
 //   ① 清洗小说正文（cleanNovelLines）
 //   ② 跨进程调用 python 流水线 run_pipeline.py（outputVideo 固定为 true）
 //   ③ 产出放在临时目录下的 mp4，返回其路径
-// 这里的清洗逻辑与 comic_service.cpp 保持一致。
+// 这里的清洗逻辑与 tuwen_service.cpp 保持一致。
 // ---------------------------------------------------------------------------
 
-constexpr double kComicParagraphsPerPage = 3.3;  // 每页约 3.3 段
-constexpr int kComicJobs = 20;                   // 流水线并发数
-constexpr const char* kComicPython = "/usr/bin/python3";
+constexpr double kTuwenParagraphsPerPage = 3.3;  // 每页约 3.3 段
+constexpr int kTuwenJobs = 20;                   // 流水线并发数
+constexpr const char* kPython = "/usr/bin/python3";
 
 // 解码一个 UTF-8 码点：入参 i 为当前字节下标，返回后 i 指向下一个字符
-uint32_t comicNextCodePoint(const std::string& text, size_t& i) {
+uint32_t NextCodePoint(const std::string& text, size_t& i) {
     uint32_t code = 0;
     size_t extra = 0;
     unsigned char first = static_cast<unsigned char>(text[i]);
@@ -1944,13 +1944,13 @@ uint32_t comicNextCodePoint(const std::string& text, size_t& i) {
 }
 
 // 空白字符（空格、制表、回车等）
-bool comicIsBlank(uint32_t code) {
+bool IsBlank(uint32_t code) {
     return code == ' ' || code == '\t' || code == '\r' || code == '\v' || code == '\f' ||
            code == 0x00A0 || code == 0x3000;
 }
 
 // 标点符号：中英文标点都算
-bool comicIsPunctuation(uint32_t code) {
+bool IsPunctuation(uint32_t code) {
     if (code < 0x80) {
         if (code <= 0x20 || code == 0x7F) return false;  // 控制字符 / 空白不是标点
         return !((code >= '0' && code <= '9') || (code >= 'A' && code <= 'Z') ||
@@ -1966,13 +1966,13 @@ bool comicIsPunctuation(uint32_t code) {
 }
 
 // 数字：半角 0-9 与全角 ０-９
-bool comicIsDigit(uint32_t code) {
+bool IsDigit(uint32_t code) {
     return (code >= '0' && code <= '9') || (code >= 0xFF10 && code <= 0xFF19);
 }
 
 // 章节号里允许出现的字符：阿拉伯/全角数字 + 中文数字
-bool comicIsChapterNumber(uint32_t code) {
-    if (comicIsDigit(code)) return true;
+bool IsChapterNumber(uint32_t code) {
+    if (IsDigit(code)) return true;
     switch (code) {
         case 0x4E00:  // 一
         case 0x4E8C:  // 二
@@ -1996,25 +1996,25 @@ bool comicIsChapterNumber(uint32_t code) {
 }
 
 // 是否是章节标题行：以「第X章」开头
-bool comicIsChapterHeading(const std::string& line) {
+bool IsChapterHeading(const std::string& line) {
     std::vector<uint32_t> codes;
-    for (size_t i = 0; i < line.size();) codes.push_back(comicNextCodePoint(line, i));
+    for (size_t i = 0; i < line.size();) codes.push_back(NextCodePoint(line, i));
     if (codes.size() < 3) return false;
     if (codes.front() != 0x7B2C) return false;  // 必须「第」开头
     size_t k = 1;
-    while (k < codes.size() && comicIsChapterNumber(codes[k])) ++k;
+    while (k < codes.size() && IsChapterNumber(codes[k])) ++k;
     if (k == 1) return false;                       // 「第」后面必须紧跟数字
     return k < codes.size() && codes[k] == 0x7AE0;  // 数字后面必须紧跟「章」
 }
 
 // 裁掉行首尾的空白（含全角空格）
-std::string comicTrimBlanks(const std::string& line) {
+std::string TrimBlanks(const std::string& line) {
     size_t begin = line.size();
     size_t end = 0;
     for (size_t i = 0; i < line.size();) {
         size_t start = i;
-        uint32_t code = comicNextCodePoint(line, i);
-        if (!comicIsBlank(code)) {
+        uint32_t code = NextCodePoint(line, i);
+        if (!IsBlank(code)) {
             if (begin == line.size()) begin = start;
             end = i;
         }
@@ -2023,25 +2023,25 @@ std::string comicTrimBlanks(const std::string& line) {
     return line.substr(begin, end - begin);
 }
 
-enum class ComicLineKind { Blank, PunctuationOnly, DigitOnly, ChapterHeading, Normal };
+enum class LineKind { Blank, PunctuationOnly, DigitOnly, ChapterHeading, Normal };
 
 // 判断一行属于哪一类（假定已裁掉行首尾空白）
-ComicLineKind comicClassifyLine(const std::string& line) {
+LineKind ClassifyLine(const std::string& line) {
     bool hasChar = false;
     bool onlyPunctuation = true;
     bool onlyDigit = true;
     for (size_t i = 0; i < line.size();) {
-        uint32_t code = comicNextCodePoint(line, i);
-        if (comicIsBlank(code)) continue;
+        uint32_t code = NextCodePoint(line, i);
+        if (IsBlank(code)) continue;
         hasChar = true;
-        if (!comicIsPunctuation(code)) onlyPunctuation = false;
-        if (!comicIsDigit(code)) onlyDigit = false;
+        if (!IsPunctuation(code)) onlyPunctuation = false;
+        if (!IsDigit(code)) onlyDigit = false;
     }
-    if (!hasChar) return ComicLineKind::Blank;
-    if (comicIsChapterHeading(line)) return ComicLineKind::ChapterHeading;
-    if (onlyPunctuation) return ComicLineKind::PunctuationOnly;
-    if (onlyDigit) return ComicLineKind::DigitOnly;
-    return ComicLineKind::Normal;
+    if (!hasChar) return LineKind::Blank;
+    if (IsChapterHeading(line)) return LineKind::ChapterHeading;
+    if (onlyPunctuation) return LineKind::PunctuationOnly;
+    if (onlyDigit) return LineKind::DigitOnly;
+    return LineKind::Normal;
 }
 
 // 清洗小说正文：依次丢弃空行、整行只有标点符号的行、整行只有数字的行、章节标题行。
@@ -2051,8 +2051,8 @@ std::string cleanNovelLines(const std::string& novel, int targetLines) {
     std::vector<std::string> kept;
     std::string line;
     auto flushLine = [&kept, &line]() {
-        std::string trimmed = comicTrimBlanks(line);
-        if (comicClassifyLine(trimmed) == ComicLineKind::Normal) {
+        std::string trimmed = TrimBlanks(line);
+        if (ClassifyLine(trimmed) == LineKind::Normal) {
             kept.push_back(std::move(trimmed));
         }
         line.clear();
@@ -2080,7 +2080,7 @@ std::string cleanNovelLines(const std::string& novel, int targetLines) {
 }
 
 // 取当前可执行文件所在目录（macOS 用 dyld 接口，比 argv[0]/cwd 可靠）
-std::string comicExecutableDir() {
+std::string tuwenExecutableDir() {
 #ifdef __APPLE__
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
@@ -2097,23 +2097,31 @@ std::string comicExecutableDir() {
 
 // python 流水线脚本所在目录：依次尝试打包布局 <exeDir>/../python/comic
 // 与开发/调试布局 <exeDir>/../../src/python/comic，返回第一个含 run_pipeline.py 的目录。
-std::string comicPipelineDir() {
-    std::string dir = comicExecutableDir();
+std::string tuwenPipelineDir(const std::string& style) {
+    std::string dir = tuwenExecutableDir();
     if (dir.empty()) return {};
-    std::vector<std::string> candidates = {
-        dir + "/../python/comic",         // 打包后的布局
-        dir + "/../../src/python/comic",  // 开发/调试（如 xcodebuild/Debug）布局
-    };
+    std::vector<std::string> candidates;
+    if (style == "comic") {
+      candidates = {
+          dir + "/../python/comic",         // 打包后的布局
+          dir + "/../../src/python/comic",  // 开发/调试（如 xcodebuild/Debug）布局
+      };
+    } else if (style == "illustration") {
+      candidates = {
+          dir + "/../python/illustration",         // 打包后的布局
+          dir + "/../../src/python/illustration",  // 开发/调试（如 xcodebuild/Debug）布局
+      };
+    }
     for (const auto& c : candidates) {
         if (fs::exists(fs::path(c) / "run_pipeline.py")) {
             return c;
         }
     }
-    return candidates.front();
+    return "";  //not found
 }
 
 // 同步执行子进程（argv 直传，无 shell 转义问题），返回退出码；启动失败返回 -1
-int comicRunProcess(const std::string& program, const std::vector<std::string>& args) {
+int runPythonProcess(const std::string& program, const std::vector<std::string>& args) {
     std::vector<std::string> owned;
     owned.reserve(args.size() + 1);
     owned.push_back(program);
@@ -2127,7 +2135,7 @@ int comicRunProcess(const std::string& program, const std::vector<std::string>& 
     // 子进程继承父进程的 stdout/stderr 与环境变量
     int rc = ::posix_spawn(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ);
     if (rc != 0) {
-        std::cerr << "comic: posix_spawn failed(" << rc << "): " << program << std::endl;
+        std::cerr << "tuwen: posix_spawn failed(" << rc << "): " << program << std::endl;
         return -1;
     }
     int status = 0;
@@ -2137,14 +2145,14 @@ int comicRunProcess(const std::string& program, const std::vector<std::string>& 
 
 // 生成漫画动画视频：novel 为小说正文，pages 为页数，tmpDir 为外部传入的临时目录。
 // 返回值：生成的 mp4 绝对路径；失败返回空字符串。
-std::string generateComicVideo(const std::string& novel, int pages, const std::string& tmpDir) {
-    if (novel.empty() || pages <= 0 || tmpDir.empty()) {
-        std::cerr << "comic: empty novel/invalid pages/empty tmpDir, skip video" << std::endl;
+std::string generateTuwenVideo(const std::string& novel, int pages, const std::string style, const std::string& tmpDir) {
+    if (novel.empty() || pages <= 0 || style.empty() || tmpDir.empty()) {
+        std::cerr << "tuwen: empty novel/invalid pages/empty style/emptytmpDir, skip video" << std::endl;
         return {};
     }
 
-    // ① 清洗正文（与 comic_service.cpp 一致）
-    std::string cleaned = cleanNovelLines(novel, static_cast<int>(pages * kComicParagraphsPerPage));
+    // ① 清洗正文（与 tuwen_service.cpp 一致）
+    std::string cleaned = cleanNovelLines(novel, static_cast<int>(pages * kTuwenParagraphsPerPage));
 
     // ② 使用外部传入的临时目录，中间文件与产物都放这里
     fs::path tmp(tmpDir);
@@ -2154,38 +2162,38 @@ std::string generateComicVideo(const std::string& novel, int pages, const std::s
     {
         std::ofstream out(novelFile, std::ios::binary);
         if (!out) {
-            std::cerr << "comic: cannot write novel file: " << novelFile << std::endl;
+            std::cerr << "tuwen: cannot write novel file: " << novelFile << std::endl;
             return {};
         }
         out << cleaned;
     }
 
     // ③ 输出 mp4（放在同一临时目录下）
-    fs::path videoFile = tmp / "comic.mp4";
+    fs::path videoFile = tmp / "tuwen.mp4";
 
     // ④ 跨进程调用 python 流水线：outputVideo 固定为 true（即加上 --output-video）
-    const std::string pyDir = comicPipelineDir();
+    const std::string pyDir = tuwenPipelineDir(style);
     if (pyDir.empty()) {
-        std::cerr << "comic: python pipeline dir not found (set MANHUA_PY_DIR)" << std::endl;
+        std::cerr << "tuwen: python pipeline dir not found" << std::endl;
         return {};
     }
-    std::cout << "comic: run pipeline, pyDir=" << pyDir << ", out=" << videoFile << std::endl;
+    std::cout << "tuwen: run pipeline, pyDir=" << pyDir << ", out=" << videoFile << std::endl;
     std::vector<std::string> args = {
         "-u",                    // 关掉 python 输出缓冲
         pyDir + "/run_pipeline.py",
         "--novel", novelFile.string(),
         "--pages", std::to_string(pages),
-        "--jobs", std::to_string(kComicJobs),
+        "--jobs", std::to_string(kTuwenJobs),
         "--output-video", videoFile.string(),
-        "--force",               // 强制重跑，等价于 comic_service.cpp 里的 --force
+        "--force",               // 强制重跑，等价于 tuwen_service.cpp 里的 --force
     };
-    int code = comicRunProcess(kComicPython, args);
+    int code = runPythonProcess(kPython, args);
     if (code != 0) {
-        std::cerr << "comic: pipeline failed, exit=" << code << std::endl;
+        std::cerr << "tuwen: pipeline failed, exit=" << code << std::endl;
         return {};
     }
     if (!fs::exists(videoFile)) {
-        std::cerr << "comic: video not produced: " << videoFile << std::endl;
+        std::cerr << "tuwen: video not produced: " << videoFile << std::endl;
         return {};
     }
     return videoFile.string();
@@ -2522,16 +2530,16 @@ void prepareAllTracks(movie::Story* story, int width, int height, [[maybe_unused
         tbdDuration = std::min(tbdDuration, story->duration);
       }
       printf("article duration:%d\n", tbdDuration);
-    } else if (track->type == "comicVideo") {
-      auto comicVideoTrack = static_cast<movie::ComicVideoTrack*>(track);
-      movie::ComicContent* content = &comicVideoTrack->content;
+    } else if (track->type == "tuwenVideo") {
+      auto tuwenVideoTrack = static_cast<movie::TuwenVideoTrack*>(track);
+      movie::TuwenContent* content = &tuwenVideoTrack->content;
       if (content->outputVideo) {
         // 生成临时目录下的漫画动画视频（正文/页数来自 track content，临时目录由外部传入）
-        std::string videoPath = tuwen::generateComicVideo(content->text, content->pages, tmpDir);
+        std::string videoPath = tuwen::generateTuwenVideo(content->text, content->pages, content->style, tmpDir);
         if (videoPath.empty()) {
           continue;
         }
-        std::cout << "comic: video generated at " << videoPath << std::endl;
+        std::cout << "tuwen: video generated at " << videoPath << std::endl;
         //手动创建video track
         pag::FFFormatUtil util(videoPath);
         auto videoTrack = new movie::VideoTrack();
@@ -2550,8 +2558,8 @@ void prepareAllTracks(movie::Story* story, int width, int height, [[maybe_unused
         videoTrack->content.location.center_x = 0.5;
         videoTrack->content.location.center_y = 0.5;
 
-        //原地替换：先释放旧的 comicVideoTrack，再替换成刚建好的 videoTrack（避免内存泄漏）
-        delete comicVideoTrack;
+        //原地替换：先释放旧的 tuwenVideoTrack，再替换成刚建好的 videoTrack（避免内存泄漏）
+        delete tuwenVideoTrack;
         track = videoTrack;
 
         tbdDuration = videoTrack->lifetime.end_time - videoTrack->lifetime.begin_time;
@@ -2559,7 +2567,7 @@ void prepareAllTracks(movie::Story* story, int width, int height, [[maybe_unused
           //this is the case of preview, cut the article duration to preview duration
           tbdDuration = std::min(tbdDuration, story->duration);
         }
-        printf("comic video duration:%d\n", tbdDuration);
+        printf("tuwen video duration:%d\n", tbdDuration);
       }
 
     } else if (track->type == "subtitle") {
@@ -2586,7 +2594,7 @@ void prepareAllTracks(movie::Story* story, int width, int height, [[maybe_unused
       //rewrite all track's lifetime
       track->lifetime.begin_time = 0;
       track->lifetime.end_time = tbdDuration;
-      // The code is going to add tail video to article or comic, but it is ugly and buggy
+      // The code is going to add tail video to article or tuwen, but it is ugly and buggy
       if (track->type == "video") {
         auto videoTrack = static_cast<movie::VideoTrack*>(track);
         //init video to get its duration
@@ -2658,15 +2666,13 @@ std::shared_ptr<JSONComposition> JSONComposition::Load(const std::string& json_s
     }
     movie::Story* story = &movie.video.stories[0];
     
-    std::string tmpDir;
+    //临时目录由调用方创建并负责清理：库不再自建，否则每次 Load（空参）都会漏一个目录
     if (tmp_dir.empty()) {
-      fs::path temp_dir = create_temp_directory();
-      tmpDir = temp_dir.string();
-      printf("system tmp dir: %s\n", tmpDir.c_str());
-    } else {
-      tmpDir = tmp_dir;
-      printf("customer tmp dir: %s\n", tmpDir.c_str());
+      std::cerr << "Error: tmp_dir is empty; create a temp dir and pass it in" << std::endl;
+      return nullptr;
     }
+    std::string tmpDir = tmp_dir;
+    printf("customer tmp dir: %s\n", tmpDir.c_str());
     bool need_underline_bgc = true;   //it is a urgly variable for adding underline background color shape layer 
 
     //prepare all tracks for rendering(including article tracks and water mark)
@@ -2899,7 +2905,7 @@ std::shared_ptr<JSONComposition> JSONComposition::Load(const std::string& json_s
             }
           }
           need_underline_bgc = false;
-        } else if (t->type == "comicVideo") {
+        } else if (t->type == "tuwenVideo") {
           //it should be replaced by video track, no need to handle here
         }
         if (progressCB) {
