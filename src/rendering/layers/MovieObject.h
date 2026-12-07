@@ -371,7 +371,7 @@ namespace movie {
         std::string text;
         int pages = 30;     // default pages per comic
         bool outputVideo = false;
-        std::string style = "comic";    //comic 漫画；illustration 插图
+        std::string style = "comic";    //comic 漫画；illustration 插图；plaintext 纯文字
         static void from_json(const json& j, TuwenContent& c) {
             j.at("text").get_to(c.text);
             if (j.contains("pages"))

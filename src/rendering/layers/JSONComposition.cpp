@@ -2111,6 +2111,11 @@ std::string tuwenPipelineDir(const std::string& style) {
           dir + "/../python/illustration",         // 打包后的布局
           dir + "/../../src/python/illustration",  // 开发/调试（如 xcodebuild/Debug）布局
       };
+    } else if (style == "plaintext") {
+      candidates = {
+          dir + "/../python/plaintext",         // 打包后的布局
+          dir + "/../../src/python/plaintext",  // 开发/调试（如 xcodebuild/Debug）布局
+      };
     }
     for (const auto& c : candidates) {
         if (fs::exists(fs::path(c) / "run_pipeline.py")) {
