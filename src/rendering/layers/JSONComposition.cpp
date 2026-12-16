@@ -2150,14 +2150,14 @@ int runPythonProcess(const std::string& program, const std::vector<std::string>&
 
 // 生成漫画动画视频：novel 为小说正文，pages 为页数，tmpDir 为外部传入的临时目录。
 // 返回值：生成的 mp4 绝对路径；失败返回空字符串。
-std::string generateTuwenVideo(const std::string& novel, int pages, const std::string style, const std::string& tmpDir) {
-    if (novel.empty() || pages <= 0 || style.empty() || tmpDir.empty()) {
-        std::cerr << "tuwen: empty novel/invalid pages/empty style/emptytmpDir, skip video" << std::endl;
+std::string generateTuwenVideo(const std::string& content, int pages, const std::string style, const std::string& tmpDir) {
+    if (content.empty() || pages <= 0 || style.empty() || tmpDir.empty()) {
+        std::cerr << "tuwen: empty content/invalid pages/empty style/emptytmpDir, skip video" << std::endl;
         return {};
     }
 
     // ① 清洗正文（与 tuwen_service.cpp 一致）
-    std::string cleaned = cleanNovelLines(novel, static_cast<int>(pages * kTuwenParagraphsPerPage));
+    std::string cleaned = cleanNovelLines(content, static_cast<int>(pages * kTuwenParagraphsPerPage));
 
     // ② 使用外部传入的临时目录，中间文件与产物都放这里
     fs::path tmp(tmpDir);
